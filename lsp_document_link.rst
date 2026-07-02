@@ -71,6 +71,8 @@ LSP 経由で clickable になるもの (esbonio 2.1.0 現状)
 - esbonio が Sphinx project (conf.py) を build できていること。project 未検出 (``get_project()`` が None) では全 feature が沈黙する。
 - objects DB は build cache に永続化されるため、stale な cache は stale な結果を返す (zed-rst README の Troubleshooting 参照)。
 - role/directive の検出は doctree 非依存の行単位 regex なので、literal block 内の記述例も link 化される (false positive)。
+- Sphinx build は ``esbonio.sphinx.pythonCommand`` の python で子 process (sphinx agent) として実行される。未設定時は esbonio 自身の interpreter (``sys.executable``) に fallback する (``server/features/sphinx_manager/config.py:102-117``)。uv tool の esbonio venv には Sphinx が入っていないため、fallback のままでは build 不能。agent module は server が PYTHONPATH 注入で供給するので、project venv 側に esbonio を入れることは必須ではない (同 config.py:141-154)。
+- inpiece は ``.zed/settings.json`` で ``lsp.esbonio.binary`` を ``.venv/Scripts/esbonio.exe`` に、``pythonCommand`` を ``.venv/Scripts/python.exe`` に向けて解決済み。ただし extension 提供 server に対する binary override の有効性は同 file の comment 自身も「未検証」としている。
 
 inpiece/docs における :ref: / `...`_ の autolink 可否
 =====================================================
@@ -140,6 +142,14 @@ autolink にできるか (実現可能性)
 
    - Zed が fragment を解釈する事実 (``hover_links.rs`` の ``parse_uri_fragment_position``) を根拠に、``:ref:`` の documentLink 化 (client 依存挙動なので opt-in 設定) を esbonio に提案する。除外理由の comment は「API の制約」だが、実際は client 依存であり Zed では成立しない。
    - 併せて 2b の名前正規化 (query 前に ``lower()`` するか NOCASE 照合) は単独でも bug fix として提案価値がある。
+
+補足
+====
+
+- **completion と definition は非対称**: target 補完 (``suggest_targets()``) は location を要求しないため、``:ref:`` の補完は definition が効かない状態でも機能する (``sphinx_support/roles.py:227-267``)。補完候補は小文字化済みの label 名 (例: ``spec:spef``) なので、補完に従って書けば上記 2b の照合 miss は起きない (2a の location 未記録は残る)。
+- ``:doc:`` の target 補完は常に絶対参照 ``/docname`` を挿入する (``sphinx_support/roles.py:253-256``)。
+- documentLink の tooltip ("Path does NOT exist" 等) は client が tooltip 対応 (``DocumentLinkClientCapabilities.tooltipSupport``) を宣言した場合のみ付与される (``rst/roles.py:217``)。Zed が宣言するかは未確認。
+- 経路 1 の ``--include`` 注入は、inpiece が既に使っている ``lsp.esbonio.binary`` override の ``arguments`` を ``["server", "--include", "<module>"]`` に変える形でも実現できる (override が有効である前提)。
 
 参考
 ====
