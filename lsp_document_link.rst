@@ -143,6 +143,101 @@ autolink にできるか (実現可能性)
    - Zed が fragment を解釈する事実 (``hover_links.rs`` の ``parse_uri_fragment_position``) を根拠に、``:ref:`` の documentLink 化 (client 依存挙動なので opt-in 設定) を esbonio に提案する。除外理由の comment は「API の制約」だが、実際は client 依存であり Zed では成立しない。
    - 併せて 2b の名前正規化 (query 前に ``lower()`` するか NOCASE 照合) は単独でも bug fix として提案価値がある。
 
+実装 (2026-07-02 追記)
+======================
+
+経路 1・2 は本 repo の ``lsp/`` 以下に実装済み:
+
+- ``lsp/esbonio_zed_links.py`` — 経路 1。``esbonio server --include esbonio_zed_links`` で読み込む server feature。``:ref:`` 系 role (objects DB 解決、location があれば ``#L<line>`` fragment 付き) と hyperlink reference (同一 file 内 ``.. _name:`` scan → objects DB の順で解決)、埋め込み target (URL / path) を documentLink 化する。
+- ``lsp/esbonio_object_locations.py`` — 経路 2。conf.py の ``extensions`` に追加する Sphinx 拡張。build-finished (priority 999、DomainObjects.commit の後) に ``std:label`` / ``std:term`` の location を doctree pickle から求めて objects table に UPDATE する。esbonio agent 外の build では何もしない。上記 2a (location 未記録) を解消し、2b (照合 miss) は経路 1 側の正規化 query で解消。
+- 配線手順は README の "Precise document links" 節。zed-rst extension 自体も ``lsp.esbonio.binary`` (path/arguments/env) を尊重するよう変更済みのため、binary override の有効性が Zed core 依存という懸念 (75 行目) は解消。
+- 検証: ``lsp/tests/run_tests.sh`` (fixture build → location 行番号・解決結果の assert、22 件 PASS)。docutils の行番号は node 型で癖がある実測結果 (section/title は underline 行、term は 1 行手前) を ``_adjusted_line()`` で補正している。
+
+call outline
+------------
+
+経路 1: ``esbonio_zed_links`` (textDocument/documentLink 要求時)::
+
+   Zed editor (link 下線表示 / cmd+click)
+     |
+     |  textDocument/documentLink (JSON-RPC, stdio)
+     v
+   esbonio server: setup.py on_document_link()
+     |    全 LanguageFeature を巡回して結果を連結
+     |
+     +--> RstRoles.document_link()              # 既存: :doc: / :download: / intersphinx
+     |
+     +--> ZedDocumentLinks.document_link()      # 本実装 (--include esbonio_zed_links)
+           |
+           +- manager.get_project(uri)          # 未 build project なら即 None -> 沈黙
+           +- scan_explicit_targets(doc.lines)  # 同一 file の ".. _name:" を事前 scan
+           |
+           +- [role pass]  行ごとに RST_ROLE.finditer()
+           |     |
+           |     +- _role_link(name, label)
+           |          +- roles.resolve_target_link()      # 非 None = 既存 feature が link 化済み -> skip
+           |          +- _role_obj_types()
+           |          |    +- roles.get_role()             # roles table -> objects provider の obj_types
+           |          +- find_object(project, obj_types, label)
+           |               +- project.get_db()             # aiosqlite -> esbonio.db
+           |               +- SELECT name, docname, location FROM objects
+           |               |    WHERE domain:objtype IN (...) AND (name = verbatim OR name = normalized)
+           |               +- location あり -> "file:///...#L<line>"    # 経路 2 が記録した行
+           |               +- location 無し -> project.docname_to_uri() # file 先頭へ fallback
+           |
+           +- [reference pass]  行ごとに HYPERLINK_REF.finditer()
+                 |    (inline literal / role の claimed span と重なる match は除外)
+                 |
+                 +- _reference_link(match)
+                      +- simple/phrase 名前付き -> resolve_named(name)
+                      |    +- local_targets lookup         # hit -> "<この doc の uri>#L<line>"
+                      |    +- find_object(std:label, std:term)
+                      +- 埋め込み target -> resolve_embedded(target)
+                           +- URL scheme -> そのまま
+                           +- path 解決 (doc 相対 / "/" は srcdir 相対) + 存在確認 -> file URI
+     |
+     |  DocumentLink[] (target に #L<line> fragment)
+     v
+   Zed: hover_links.rs
+     +- document_link_target_to_hover_link()
+     +- parse_uri_fragment_position()           # #L<line> を 0-based 位置に変換して jump
+
+経路 2: ``esbonio_object_locations`` (Sphinx build 時)::
+
+   esbonio server (SphinxManager)
+     |
+     |  JSON-RPC (stdio) で build 指示
+     v
+   sphinx agent process: SphinxHandler.build_sphinx_app()
+     +- app.build()        # esbonio.sphinx_agent.app.Sphinx / app.esbonio.db = sqlite3
+          |
+          |  event: doctree-read
+          +--> DomainObjects.doctree_read()          # 既存: nodes.target (refid 付き) のみ位置記録
+          |      (autosectionlabel / glossary は target node を作らない -> 記録されない = 課題 2a)
+          |
+          |  event: build-finished  (priority 500)
+          +--> DomainObjects.commit()
+          |      +- objects table を全 clear + INSERT  # std:label / std:term は location = NULL
+          |
+          |  event: build-finished  (priority 999)     # commit の後に走るのが要点
+          +--> esbonio_object_locations.record_locations()
+                 +- getattr(app, "esbonio", None)      # None (素の sphinx-build) なら即 return
+                 +- std = env.get_domain("std")
+                 |    +- std.labels / std.anonlabels        # name -> (docname, node_id)
+                 |    +- std.objects[("term", name)]        # glossary term
+                 +- SELECT rowid, ... FROM objects WHERE location IS NULL
+                 +- docname が env.all_docs 外 (genindex 等) は skip
+                 +- _find_location(docname, node_id)
+                 |    +- env.get_doctree(docname)      # doctree pickle 読込 (incremental build でも揃う)
+                 |    +- doctree.ids[node_id] -> findall() で line を持つ最初の node
+                 |    +- _adjusted_line()              # 実測補正: section/title -2, term 0, 他 -1
+                 +- UPDATE objects SET location = ? WHERE rowid = ? ; commit()
+     |
+     v
+   esbonio.db (objects.location) <-- 経路 1 の find_object() と既存 definition がここを参照
+
+2 経路の接点は ``esbonio.db`` の ``objects.location`` 列: 経路 2 が build 毎に書き、経路 1 が要求毎に読んで ``#L<line>`` fragment に変換する。
+
 補足
 ====
 

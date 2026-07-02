@@ -1,3 +1,5 @@
 /*.wasm
 /target
 grammars/
+__pycache__/
+*.egg-info/

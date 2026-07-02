@@ -129,6 +129,30 @@ impl zed::Extension for RstExtension {
         language_server_id: &LanguageServerId,
         worktree: &zed::Worktree,
     ) -> Result<zed::Command> {
+        // Honor `lsp.esbonio.binary` from Zed settings so users can point at a
+        // project-local esbonio or pass extra arguments (e.g.
+        // `["server", "--include", "esbonio_zed_links"]`).
+        let binary_settings = LspSettings::for_worktree("esbonio", worktree)
+            .ok()
+            .and_then(|settings| settings.binary);
+        let binary_args = binary_settings
+            .as_ref()
+            .and_then(|binary| binary.arguments.clone());
+        let binary_env: zed::EnvVars = binary_settings
+            .as_ref()
+            .and_then(|binary| binary.env.clone())
+            .map(|env| env.into_iter().collect())
+            .unwrap_or_default();
+
+        // An explicit binary path opts out of the auto-install machinery.
+        if let Some(path) = binary_settings.as_ref().and_then(|binary| binary.path.clone()) {
+            return Ok(zed::Command {
+                command: path,
+                args: binary_args.unwrap_or_else(|| vec!["server".to_string()]),
+                env: binary_env,
+            });
+        }
+
         zed::set_language_server_installation_status(
             language_server_id,
             &zed::LanguageServerInstallationStatus::CheckingForUpdate,
@@ -137,12 +161,14 @@ impl zed::Extension for RstExtension {
         let binary_path = self.ensure_esbonio_installed(language_server_id, worktree)?;
         self.check_for_updates(worktree);
 
-        let env = worktree.shell_env();
-        let args = match self.esbonio_major_version(&binary_path, &env) {
-            Some(major) if major >= 2 => vec!["server".to_string()],
-            Some(_) => vec![],
-            None => vec!["server".to_string()],
-        };
+        let args = binary_args.unwrap_or_else(|| {
+            let env = worktree.shell_env();
+            match self.esbonio_major_version(&binary_path, &env) {
+                Some(major) if major >= 2 => vec!["server".to_string()],
+                Some(_) => vec![],
+                None => vec!["server".to_string()],
+            }
+        });
 
         zed::set_language_server_installation_status(
             language_server_id,
@@ -152,7 +178,7 @@ impl zed::Extension for RstExtension {
         Ok(zed::Command {
             command: binary_path,
             args,
-            env: Default::default(),
+            env: binary_env,
         })
     }
 
